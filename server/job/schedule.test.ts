@@ -37,7 +37,7 @@ describe('startJobs', () => {
   afterEach(() => {
     // Cancel the real schedules so the test process can exit.
     for (const scheduledJob of scheduledJobs.splice(0)) {
-      scheduledJob.job.cancel();
+      scheduledJob.job.stop();
     }
   });
 
@@ -88,7 +88,7 @@ describe('startJobs', () => {
     );
     for (const job of firstJobs) {
       assert.strictEqual(
-        job.nextInvocation(),
+        job.nextRun(),
         null,
         `${job.name} from the first schedule must be cancelled`
       );

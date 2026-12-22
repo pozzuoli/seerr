@@ -308,6 +308,7 @@ const mergeMedia = async (
         jellyfinMediaId: incoming.jellyfinMediaId,
         jellyfinMediaId4k: incoming.jellyfinMediaId4k,
         mediaAddedAt: incoming.mediaAddedAt,
+        plexRatingKeys: incoming.plexRatingKeys,
         lastSeasonChange: incoming.lastSeasonChange,
       });
 
@@ -357,6 +358,14 @@ const mergeMedia = async (
       'jellyfinMediaId',
       'jellyfinMediaId4k',
     ]);
+
+    // The stored key list wins over the single keys once it exists, so it has
+    // to learn the other instance's keys too.
+    if (existing.plexRatingKeys || incoming.plexRatingKeys) {
+      for (const ratingKey of incoming.getPlexRatingKeys()) {
+        changed = existing.addPlexRatingKey(ratingKey) || changed;
+      }
+    }
 
     if (
       !existing.tvdbId &&
