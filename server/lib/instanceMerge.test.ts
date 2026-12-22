@@ -196,6 +196,31 @@ describe('mergeInstance', () => {
     assert.equal(summary.media.updated, 1);
   });
 
+  it('adds the other instance’s Plex keys to a stored key list', async () => {
+    await createMedia(destination, {
+      mediaType: MediaType.MOVIE,
+      tmdbId: 550,
+      status: MediaStatus.AVAILABLE,
+      jellyfinMediaId: 'jf-550',
+      // Plex was here once and every key has since been dropped.
+      plexRatingKeys: [],
+    });
+    await createMedia(source, {
+      mediaType: MediaType.MOVIE,
+      tmdbId: 550,
+      status: MediaStatus.AVAILABLE,
+      ratingKey: 'plex-550',
+    });
+
+    await mergeInstance({ source, destination, apply: true });
+
+    const shared = await destination.getRepository(Media).findOneOrFail({
+      where: { tmdbId: 550 },
+    });
+
+    assert.deepEqual(shared.getPlexRatingKeys(), ['plex-550']);
+  });
+
   it('merges seasons by season number', async () => {
     const destMedia = await createMedia(destination, {
       mediaType: MediaType.TV,

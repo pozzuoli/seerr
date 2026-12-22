@@ -4,9 +4,10 @@ import type {
   AddSeriesOptions,
   SonarrSeries,
 } from '@server/api/servarr/sonarr';
-import SonarrAPI from '@server/api/servarr/sonarr';
+import SonarrAPI, {
+  SonarrMissingSeasonsError,
+} from '@server/api/servarr/sonarr';
 import TheMovieDb from '@server/api/themoviedb';
-import { ANIME_KEYWORD_ID } from '@server/api/themoviedb/constants';
 import {
   MediaRequestStatus,
   MediaStatus,
@@ -18,6 +19,11 @@ import { MediaRequest } from '@server/entity/MediaRequest';
 import Season from '@server/entity/Season';
 import SeasonRequest from '@server/entity/SeasonRequest';
 import notificationManager, { Notification } from '@server/lib/notifications';
+import {
+  isAnimeMedia,
+  resolveService,
+  resolveServiceDefaults,
+} from '@server/lib/serviceDefaults';
 import { getSettings } from '@server/lib/settings';
 import logger from '@server/logger';
 import { withNestedTransaction } from '@server/utils/nestedTransaction';
@@ -181,10 +187,93 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
     }
   }
 
+  // A series can be AVAILABLE before a requested season Sonarr lacked has a row
+  private isRequestAvailable(entity: MediaRequest, media: Media): boolean {
+    const statusKey = entity.is4k ? 'status4k' : 'status';
+
+    return entity.type === MediaType.TV
+      ? entity.seasons.length > 0 &&
+          entity.seasons.every((rs) =>
+            media.seasons.some(
+              (s) =>
+                s.seasonNumber === rs.seasonNumber &&
+                s[statusKey] === MediaStatus.AVAILABLE
+            )
+          )
+      : media[statusKey] === MediaStatus.AVAILABLE;
+  }
+
+  // Only a stale explicit serverId fails; no default with no override is a supported setup.
+  private async handleUnresolvedServer(
+    entity: MediaRequest,
+    manager: EntityManager,
+    service: 'Radarr' | 'Sonarr'
+  ): Promise<boolean> {
+    const tier = entity.is4k ? '4K ' : '';
+    const hasExplicitServer = entity.serverId != null && entity.serverId >= 0;
+
+    if (!hasExplicitServer) {
+      const servers = getSettings()[service === 'Radarr' ? 'radarr' : 'sonarr'];
+      logger.warn(
+        servers.length === 0
+          ? `No ${service} server configured, skipping request processing`
+          : `There is no default ${tier}${service} server configured. Did you set any of your ${tier}${service} servers as default?`,
+        {
+          label: 'Media Request',
+          requestId: entity.id,
+          mediaId: entity.media.id,
+        }
+      );
+      return false;
+    }
+
+    const media = await manager.getRepository(Media).findOne({
+      where: { id: entity.media.id },
+    });
+    if (!media) {
+      return false;
+    }
+
+    if (this.isRequestAvailable(entity, media)) {
+      logger.warn('Media already exists, marking request as COMPLETED', {
+        label: 'Media Request',
+        requestId: entity.id,
+        mediaId: entity.media.id,
+      });
+
+      entity.status = MediaRequestStatus.COMPLETED;
+      if (entity.type === MediaType.TV) {
+        entity.seasons.forEach((season) => {
+          season.status = MediaRequestStatus.COMPLETED;
+        });
+      }
+      await manager.getRepository(MediaRequest).save(entity);
+      return true;
+    }
+
+    logger.warn(
+      `The ${tier}${service} server for this request no longer exists, marking status as FAILED`,
+      {
+        label: 'Media Request',
+        requestId: entity.id,
+        mediaId: entity.media.id,
+        serverId: entity.serverId,
+        is4k: entity.is4k,
+      }
+    );
+
+    if (entity.status !== MediaRequestStatus.FAILED) {
+      entity.status = MediaRequestStatus.FAILED;
+      await manager.getRepository(MediaRequest).save(entity);
+      MediaRequest.sendNotification(entity, media, Notification.MEDIA_FAILED);
+    }
+    return false;
+  }
+
   public async sendToRadarr(
     entity: MediaRequest,
     manager: EntityManager
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (
       entity.status === MediaRequestStatus.APPROVED &&
       entity.type === MediaType.MOVIE
@@ -193,76 +282,50 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
         const mediaRepository = manager.getRepository(Media);
         const settings = getSettings();
         if (settings.radarr.length === 0 && !settings.radarr[0]) {
-          logger.info(
-            'No Radarr server configured, skipping request processing',
+          return await this.handleUnresolvedServer(entity, manager, 'Radarr');
+        }
+
+        const { service: radarrSettings, fellBack } = resolveService(
+          settings.radarr,
+          entity.is4k,
+          entity.serverId
+        );
+        const useRequestOverrides = !fellBack;
+
+        if (fellBack) {
+          logger.warn(
+            `Request server ID ${entity.serverId} is not a configured ${
+              entity.is4k ? '4K' : 'non-4K'
+            } Radarr server, falling back to the default server`,
             {
               label: 'Media Request',
               requestId: entity.id,
               mediaId: entity.media.id,
             }
           );
-          return;
-        }
-
-        let radarrSettings = settings.radarr.find(
-          (radarr) => radarr.isDefault && radarr.is4k === entity.is4k
-        );
-        let useRequestOverrides = true;
-
-        if (
-          entity.serverId !== null &&
-          entity.serverId >= 0 &&
-          radarrSettings?.id !== entity.serverId
-        ) {
-          const overrideServer = settings.radarr.find(
-            (radarr) =>
-              radarr.id === entity.serverId && radarr.is4k === entity.is4k
+        } else if (radarrSettings && !radarrSettings.isDefault) {
+          logger.info(
+            `Request has an override server: ${radarrSettings.name}`,
+            {
+              label: 'Media Request',
+              requestId: entity.id,
+              mediaId: entity.media.id,
+            }
           );
-
-          if (overrideServer) {
-            radarrSettings = overrideServer;
-            logger.info(
-              `Request has an override server: ${radarrSettings.name}`,
-              {
-                label: 'Media Request',
-                requestId: entity.id,
-                mediaId: entity.media.id,
-              }
-            );
-          } else {
-            useRequestOverrides = false;
-            logger.warn(
-              `Request server ID ${entity.serverId} is not a configured ${
-                entity.is4k ? '4K' : 'non-4K'
-              } Radarr server, falling back to the default server`,
-              {
-                label: 'Media Request',
-                requestId: entity.id,
-                mediaId: entity.media.id,
-              }
-            );
-          }
         }
 
         if (!radarrSettings) {
-          logger.warn(
-            `There is no default ${
-              entity.is4k ? '4K ' : ''
-            }Radarr server configured. Did you set any of your ${
-              entity.is4k ? '4K ' : ''
-            }Radarr servers as default?`,
-            {
-              label: 'Media Request',
-              requestId: entity.id,
-              mediaId: entity.media.id,
-            }
-          );
-          return;
+          return await this.handleUnresolvedServer(entity, manager, 'Radarr');
         }
 
-        let rootFolder = radarrSettings.activeDirectory;
-        let qualityProfile = radarrSettings.activeProfileId;
-        let tags = radarrSettings.tags ? [...radarrSettings.tags] : [];
+        const defaults = resolveServiceDefaults(
+          MediaType.MOVIE,
+          radarrSettings,
+          false
+        );
+        let rootFolder = defaults.rootFolder;
+        let qualityProfile = defaults.profileId;
+        let tags = defaults.tags;
 
         if (
           useRequestOverrides &&
@@ -318,7 +381,7 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
             requestId: entity.id,
             mediaId: entity.media.id,
           });
-          return;
+          return false;
         }
 
         if (
@@ -333,7 +396,7 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
           const requestRepository = manager.getRepository(MediaRequest);
           entity.status = MediaRequestStatus.COMPLETED;
           await requestRepository.save(entity);
-          return;
+          return true;
         }
 
         const tmdb = new TheMovieDb();
@@ -502,12 +565,13 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
         }
       }
     }
+    return false;
   }
 
   public async sendToSonarr(
     entity: MediaRequest,
     manager: EntityManager
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (
       entity.status === MediaRequestStatus.APPROVED &&
       entity.type === MediaType.TV
@@ -516,71 +580,40 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
         const mediaRepository = manager.getRepository(Media);
         const settings = getSettings();
         if (settings.sonarr.length === 0 && !settings.sonarr[0]) {
+          return await this.handleUnresolvedServer(entity, manager, 'Sonarr');
+        }
+
+        const { service: sonarrSettings, fellBack } = resolveService(
+          settings.sonarr,
+          entity.is4k,
+          entity.serverId
+        );
+        const useRequestOverrides = !fellBack;
+
+        if (fellBack) {
           logger.warn(
-            'No Sonarr server configured, skipping request processing',
+            `Request server ID ${entity.serverId} is not a configured ${
+              entity.is4k ? '4K' : 'non-4K'
+            } Sonarr server, falling back to the default server`,
             {
               label: 'Media Request',
               requestId: entity.id,
               mediaId: entity.media.id,
             }
           );
-          return;
-        }
-
-        let sonarrSettings = settings.sonarr.find(
-          (sonarr) => sonarr.isDefault && sonarr.is4k === entity.is4k
-        );
-        let useRequestOverrides = true;
-
-        if (
-          entity.serverId !== null &&
-          entity.serverId >= 0 &&
-          sonarrSettings?.id !== entity.serverId
-        ) {
-          const overrideServer = settings.sonarr.find(
-            (sonarr) =>
-              sonarr.id === entity.serverId && sonarr.is4k === entity.is4k
+        } else if (sonarrSettings && !sonarrSettings.isDefault) {
+          logger.info(
+            `Request has an override server: ${sonarrSettings.name}`,
+            {
+              label: 'Media Request',
+              requestId: entity.id,
+              mediaId: entity.media.id,
+            }
           );
-
-          if (overrideServer) {
-            sonarrSettings = overrideServer;
-            logger.info(
-              `Request has an override server: ${sonarrSettings.name}`,
-              {
-                label: 'Media Request',
-                requestId: entity.id,
-                mediaId: entity.media.id,
-              }
-            );
-          } else {
-            useRequestOverrides = false;
-            logger.warn(
-              `Request server ID ${entity.serverId} is not a configured ${
-                entity.is4k ? '4K' : 'non-4K'
-              } Sonarr server, falling back to the default server`,
-              {
-                label: 'Media Request',
-                requestId: entity.id,
-                mediaId: entity.media.id,
-              }
-            );
-          }
         }
 
         if (!sonarrSettings) {
-          logger.warn(
-            `There is no default ${
-              entity.is4k ? '4K ' : ''
-            }Sonarr server configured. Did you set any of your ${
-              entity.is4k ? '4K ' : ''
-            }Sonarr servers as default?`,
-            {
-              label: 'Media Request',
-              requestId: entity.id,
-              mediaId: entity.media.id,
-            }
-          );
-          return;
+          return await this.handleUnresolvedServer(entity, manager, 'Sonarr');
         }
 
         const media = await mediaRepository.findOne({
@@ -591,9 +624,7 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
           throw new Error('Media data not found');
         }
 
-        if (
-          media[entity.is4k ? 'status4k' : 'status'] === MediaStatus.AVAILABLE
-        ) {
+        if (this.isRequestAvailable(entity, media)) {
           logger.warn('Media already exists, marking request as COMPLETED', {
             label: 'Media Request',
             requestId: entity.id,
@@ -606,7 +637,7 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
             season.status = MediaRequestStatus.COMPLETED;
           });
           await requestRepository.save(entity);
-          return;
+          return true;
         }
 
         const tmdb = new TheMovieDb();
@@ -619,14 +650,28 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
 
         if (!tvdbId) {
           const requestRepository = manager.getRepository(MediaRequest);
-          await mediaRepository.remove(media);
-          await requestRepository.remove(entity);
-          throw new Error('TVDB ID not found');
+          entity.status = MediaRequestStatus.FAILED;
+          await requestRepository.save(entity);
+
+          logger.warn(
+            'Could not resolve a TVDB ID for series request, marking status as FAILED',
+            {
+              label: 'Media Request',
+              requestId: entity.id,
+              mediaId: entity.media.id,
+              tmdbId: media.tmdbId,
+            }
+          );
+
+          MediaRequest.sendNotification(
+            entity,
+            media,
+            Notification.MEDIA_FAILED
+          );
+          return false;
         }
 
-        const isAnime = series.keywords.results.some(
-          (keyword) => keyword.id === ANIME_KEYWORD_ID
-        );
+        const isAnime = isAnimeMedia(series);
 
         // seriesType only controls how Sonarr parses/numbers episodes
         // it is sent in the addSeries payload and must not gate anime routing
@@ -637,25 +682,15 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
           seriesType = sonarrSettings.animeSeriesType ?? 'anime';
         }
 
-        let rootFolder =
-          isAnime && sonarrSettings.activeAnimeDirectory
-            ? sonarrSettings.activeAnimeDirectory
-            : sonarrSettings.activeDirectory;
-        let qualityProfile =
-          isAnime && sonarrSettings.activeAnimeProfileId
-            ? sonarrSettings.activeAnimeProfileId
-            : sonarrSettings.activeProfileId;
-        let languageProfile =
-          isAnime && sonarrSettings.activeAnimeLanguageProfileId
-            ? sonarrSettings.activeAnimeLanguageProfileId
-            : sonarrSettings.activeLanguageProfileId;
-        let tags = isAnime
-          ? sonarrSettings.animeTags
-            ? [...sonarrSettings.animeTags]
-            : []
-          : sonarrSettings.tags
-            ? [...sonarrSettings.tags]
-            : [];
+        const defaults = resolveServiceDefaults(
+          MediaType.TV,
+          sonarrSettings,
+          isAnime
+        );
+        let rootFolder = defaults.rootFolder;
+        let qualityProfile = defaults.profileId;
+        let languageProfile = defaults.languageProfileId;
+        let tags = defaults.tags;
 
         if (
           useRequestOverrides &&
@@ -773,31 +808,44 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
           searchNow: !sonarrSettings.preventSearch,
         };
 
+        const linkSeries = async (sonarrSeries: SonarrSeries) => {
+          // Needs its own repository as this runs detached from the request transaction
+          const mediaRepository = getRepository(Media);
+          // We grab media again here to make sure we have the latest version of it
+          const media = await mediaRepository.findOne({
+            where: { id: entity.media.id },
+          });
+
+          if (!media) {
+            throw new Error('Media data not found');
+          }
+
+          media[entity.is4k ? 'externalServiceId4k' : 'externalServiceId'] =
+            sonarrSeries.id;
+          media[entity.is4k ? 'externalServiceSlug4k' : 'externalServiceSlug'] =
+            sonarrSeries.titleSlug;
+          media[entity.is4k ? 'serviceId4k' : 'serviceId'] = sonarrSettings?.id;
+          await mediaRepository.save(media);
+        };
+
         // Run entity asynchronously so we don't wait for it on the UI side
         sonarr
           .addSeries(sonarrSeriesOptions)
-          .then(async (sonarrSeries) => {
-            // Needs its own repository as this runs detached from the request transaction
-            const mediaRepository = getRepository(Media);
-            // We grab media again here to make sure we have the latest version of it
-            const media = await mediaRepository.findOne({
-              where: { id: entity.media.id },
-            });
-
-            if (!media) {
-              throw new Error('Media data not found');
+          .then(linkSeries)
+          .catch(async (e) => {
+            if (e instanceof SonarrMissingSeasonsError && e.series) {
+              await linkSeries(e.series).catch((linkError) => {
+                logger.error('Failed to save the Sonarr series link', {
+                  label: 'Media Request',
+                  requestId: entity.id,
+                  errorMessage:
+                    linkError instanceof Error
+                      ? linkError.message
+                      : String(linkError),
+                });
+              });
             }
 
-            media[entity.is4k ? 'externalServiceId4k' : 'externalServiceId'] =
-              sonarrSeries.id;
-            media[
-              entity.is4k ? 'externalServiceSlug4k' : 'externalServiceSlug'
-            ] = sonarrSeries.titleSlug;
-            media[entity.is4k ? 'serviceId4k' : 'serviceId'] =
-              sonarrSettings?.id;
-            await mediaRepository.save(media);
-          })
-          .catch(async () => {
             try {
               const requestRepository = getRepository(MediaRequest);
 
@@ -875,6 +923,7 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
         }
       }
     }
+    return false;
   }
 
   public async updateParentStatus(
@@ -1105,9 +1154,16 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
       return;
     }
 
+    let alreadyNotified = false;
     try {
-      await this.sendToRadarr(event.entity as MediaRequest, event.manager);
-      await this.sendToSonarr(event.entity as MediaRequest, event.manager);
+      alreadyNotified = await this.sendToRadarr(
+        event.entity as MediaRequest,
+        event.manager
+      );
+      alreadyNotified ||= await this.sendToSonarr(
+        event.entity as MediaRequest,
+        event.manager
+      );
     } catch (e) {
       logger.error('Error while sending to *arr in afterUpdate subscriber', {
         label: 'Media Request',
@@ -1121,7 +1177,10 @@ export class MediaRequestSubscriber implements EntitySubscriberInterface<MediaRe
         await this.updateParentStatus(manager, event.entity as MediaRequest);
       });
 
-      if (event.entity.status === MediaRequestStatus.COMPLETED) {
+      if (
+        !alreadyNotified &&
+        event.entity.status === MediaRequestStatus.COMPLETED
+      ) {
         if (event.entity.media.mediaType === MediaType.MOVIE) {
           await this.notifyAvailableMovie(event.entity as MediaRequest, event);
         }
